@@ -533,3 +533,113 @@ void install_sigill_handler(void)
 	return;
 }
 
+/* Protect our SIGILL handler against a trapped rt_sigaction(SIGILL, ...).
+ *
+ * systrap relies on SIGILL always being caught by handle_sigill: every syscall
+ * is a ud2, and an un-handled ud2 is fatal. So if anything installs a different
+ * SIGILL disposition we would stop being able to emulate syscalls. The motivating
+ * case is fork+exec: glibc's posix_spawn (used by system()) resets every CAUGHT
+ * signal to SIG_DFL in the child before execve. The child's rt_sigaction(SIGILL,
+ * {SIG_DFL}) is itself a trapped ud2 we still handle, but performing it removes
+ * our handler, so the next trapped syscall kills the child with SIGILL -- before
+ * it can exec. (bare fork()+exec() works, because fork() does not reset handlers.)
+ *
+ * Here we neutralise such a request: we keep OUR handler installed in the kernel
+ * and, if the caller asked for a real handler, stash it as the chained handler so
+ * genuine (non-trap-site) SIGILLs still reach it (see handle_sigill). This relies
+ * on the generic emulation path reading arguments from gsp->args[] (see
+ * do_syscallN in do-syscall.h), so rewriting gsp->args[1] takes effect.
+ *
+ * Placed after install_sigill_handler so the sigill_restorer macro (and SA_NODEFER
+ * fallback) defined there are in scope. install_sigill_handler's own rt_sigaction
+ * goes via raw_rt_sigaction inside this DSO, whose syscalls are never trapped, so
+ * it is not affected by this. */
+#ifndef SYS_rt_sigaction
+#ifdef __NR_rt_sigaction
+#define SYS_rt_sigaction __NR_rt_sigaction
+#else
+#define SYS_rt_sigaction 13 /* x86-64 */
+#endif
+#endif
+void __systrap_protect_sigill_sigaction(struct generic_syscall *gsp)
+{
+	if (gsp->syscall_number != SYS_rt_sigaction) return;
+	if ((int) gsp->args[0] != SIGILL) return;
+	const unsigned long *act = (const unsigned long *) gsp->args[1];
+	if (!act) return; /* query-only (act == NULL): nothing to protect */
+
+	/* kernel struct sigaction: handler@word0, flags@1, restorer@2, mask@3
+	 * (the layout liballocs's __systrap_pre_handling also assumes). */
+	void *requested = (void *) act[0];
+	if (requested != (void *) 0 /*SIG_DFL*/ && requested != (void *) 1 /*SIG_IGN*/)
+	{
+		/* A real client SIGILL handler: keep ours in front and chain to theirs.
+		 * Leave the chained handler unchanged for SIG_DFL/SIG_IGN, so a
+		 * posix_spawn child's reset does not clobber a parent's chained handler
+		 * through shared (CLONE_VM) memory. */
+		__systrap_chained_sigill_handler = (void (*)(int, void *, void *)) requested;
+	}
+
+	/* Rewrite the action so the kernel re-installs OUR handler, exactly as
+	 * install_sigill_handler does. */
+	static __thread unsigned long buf[8]; /* >= 32-byte kernel sigaction */
+	buf[0] = (unsigned long) &handle_sigill;
+	buf[1] = (unsigned long) (SA_RESTORER | SA_NODEFER);
+	buf[2] = (unsigned long) sigill_restorer;
+	buf[3] = act[3] & ~(1UL << (SIGILL - 1)); /* never let SIGILL be blocked */
+	gsp->args[1] = (long) buf;
+}
+
+/* Keep our SIGILL handler installed across a clone/clone3 that asks the kernel to
+ * reset signal handlers in the child.
+ *
+ * Modern glibc posix_spawn() (used by system()) clones the child with
+ * CLONE_CLEAR_SIGHAND: the kernel atomically resets every signal handler to
+ * SIG_DFL in the child at clone time -- before the child runs any code. That
+ * wipes our SIGILL handler, so the child's first trapped syscall (a ud2) is a
+ * fatal SIGILL with no handler. (This is why posix_spawn dies under systrap while
+ * a plain fork()+exec() works: fork does not clear sighand.) We cannot intercept
+ * it via rt_sigaction because the kernel does it as part of the clone itself.
+ *
+ * Strip CLONE_CLEAR_SIGHAND so the child inherits our handler instead. The child
+ * is about to execve (which resets handlers via the new image anyway) or, for
+ * posix_spawn, resets them itself in user code -- which
+ * __systrap_protect_sigill_sigaction then guards. Rewrites gsp->args in place
+ * (clone: flags is arg0; clone3: flags lives in the clone_args struct, which we
+ * copy and redirect). */
+#ifndef CLONE_CLEAR_SIGHAND
+#define CLONE_CLEAR_SIGHAND 0x100000000ULL
+#endif
+#ifndef SYS_clone
+#ifdef __NR_clone
+#define SYS_clone __NR_clone
+#else
+#define SYS_clone 56 /* x86-64 */
+#endif
+#endif
+#ifndef SYS_clone3
+#ifdef __NR_clone3
+#define SYS_clone3 __NR_clone3
+#else
+#define SYS_clone3 435 /* x86-64 */
+#endif
+#endif
+void __systrap_protect_clone_sighand(struct generic_syscall *gsp)
+{
+	if (gsp->syscall_number == SYS_clone)
+	{
+		gsp->args[0] &= ~(long) CLONE_CLEAR_SIGHAND; /* clone: flags is arg0 */
+	}
+	else if (gsp->syscall_number == SYS_clone3)
+	{
+		struct clone_args *ca = (struct clone_args *) gsp->args[0];
+		if (ca && (ca->flags & CLONE_CLEAR_SIGHAND))
+		{
+			static __thread struct clone_args copy;
+			copy = *ca;
+			copy.flags &= ~(unsigned long long) CLONE_CLEAR_SIGHAND;
+			gsp->args[0] = (long) &copy;
+		}
+	}
+}
+

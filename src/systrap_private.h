@@ -13,6 +13,22 @@ _Bool __systrap_is_trap_site(uintptr_t addr) __attribute__((visibility("hidden")
 /* The client SIGILL handler to chain to for non-trap-site SIGILLs (or NULL). */
 extern void (*__systrap_chained_sigill_handler)(int, void *, void *)
 	__attribute__((visibility("hidden")));
+/* For a trapped rt_sigaction(SIGILL, ...): keep OUR handler installed (so SIGILL
+ * stays deliverable and trapped syscalls keep being emulated) and stash any real
+ * client handler for chaining. Called on the syscall-emulation path before the
+ * real rt_sigaction runs; rewrites gsp->args[1] in place. Without this, e.g.
+ * glibc posix_spawn() resets caught signals to SIG_DFL in the child, removing our
+ * handler and making the next trapped syscall fatal (so system()/posix_spawn die
+ * under systrap). */
+struct generic_syscall;
+void __systrap_protect_sigill_sigaction(struct generic_syscall *gsp)
+	__attribute__((visibility("hidden")));
+/* For a trapped clone/clone3: strip CLONE_CLEAR_SIGHAND so the child keeps OUR
+ * SIGILL handler (otherwise the kernel resets it at clone time and the child's
+ * first trapped syscall is fatal -- the real reason posix_spawn/system die under
+ * systrap). Called on the emulation path before the clone is performed. */
+void __systrap_protect_clone_sighand(struct generic_syscall *gsp)
+	__attribute__((visibility("hidden")));
 
 #ifdef SYSTRAP_DEFINE_FILE
 struct _IO_FILE;

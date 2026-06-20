@@ -292,6 +292,16 @@ void handle_sigill(int n)
 	 * publish the saved application context so a concurrent GC barrier signal
 	 * sees this thread as in-systrap (see __systrap_current_frame). */
 	__systrap_current_frame = p_frame;
+	/* Don't let this syscall remove our SIGILL handler (e.g. a posix_spawn child
+	 * resetting caught signals to SIG_DFL would otherwise make the next trapped
+	 * syscall fatal). Runs before pre_handling so its rt_sigaction mask-strip
+	 * composes on top of our rewritten action. */
+	__systrap_protect_sigill_sigaction(&gsp);
+	/* Strip CLONE_CLEAR_SIGHAND from clone/clone3 so the child keeps our SIGILL
+	 * handler (the kernel would otherwise wipe it at clone time, killing the child
+	 * on its first trapped syscall -- the actual cause of posix_spawn/system dying
+	 * under systrap). Must run before the clone is dispatched/performed below. */
+	__systrap_protect_clone_sighand(&gsp);
 	__systrap_pre_handling(&gsp);
 	if (replaced_syscalls[gsp.syscall_number])
 	{
