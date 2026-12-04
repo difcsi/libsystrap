@@ -651,12 +651,10 @@ Z||Z'|________|/    incl. saved ip = clone site (1)    |________|/    incl saved
 	{
 		/* Child: rt_sigreturn directly from the copied sigframe instead of
 		 * unwinding handle_sigill's epilogue. See the matching comment in
-		 * do_clone3. Use the child's own current SP (on the new thread stack),
-		 * 16-byte aligned; RSP for the syscall must be &uc (kernel reads the
-		 * frame at RSP-8). */
-		uintptr_t child_sp;
-		__asm__ volatile ("movq %%rsp, %0" : "=r"(child_sp));
-		gsp->saved_context->uc.uc_mcontext.MC_REG_SP = child_sp & ~(uintptr_t) 0xf;
+		 * do_clone3. Unlike there, keep the SP fixup_sigframe_for_return set:
+		 * it is clone()'s stack argument, from which glibc's clone() pops the
+		 * thread function and its argument. RSP for the syscall must be &uc
+		 * (kernel reads the frame at RSP-8). */
 		/* Resuming into application code; this thread is no longer in systrap. */
 		__systrap_current_frame = (struct ibcs_sigframe *) 0;
 		void *uc_addr = (void*) &gsp->saved_context->uc;
