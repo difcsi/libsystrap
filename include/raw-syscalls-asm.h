@@ -62,7 +62,7 @@
 #define SYSCALL_CLOBBER_LIST(nargs) \
 	ANY_SYSCALL_CLOBBER_LIST \
 	SYSCALL_CLOBBERS(nargs) \
-	, "cc" /*, "memory" */
+	, "cc", "memory"
 
 #define FIX_STACK_ALIGNMENT \
 	"movq %%rsp, %%r12\n\
@@ -115,7 +115,7 @@
  *	 condition codes, memory
  */
 #define SYSCALL_CLOBBER_LIST(nargs) \
-	"cc" /*, "memory" */
+	"cc", "memory"
 /* HACK: we can't declare all registers as clobbered, as gcc complains --
  * not just about ebp (special) but about unsatisfiable constraints. Instead
  * of clobbering we need to save/restore.
