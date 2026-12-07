@@ -72,13 +72,21 @@ static _Bool other_thread_blocks(unsigned long long bits, int *p_tid)
 			char *end = path + 16;
 			for (const char *c = name; *c; ++c) *end++ = *c;
 			strcpy(end, "/status");
-			char st[2048];
+			char st[2048], *blk = NULL;
 			int fd = raw_open(path, O_RDONLY, 0);
 			if (fd < 0) continue;
-			int len = raw_read(fd, st, sizeof st - 1);
+			/* read until the whole SigBlk line is in: a long Groups line can push it far */
+			int have = 0, len;
+			while ((len = raw_read(fd, st + have, sizeof st - 1 - have)) > 0)
+			{
+				have += len; st[have] = '\0';
+				if ((blk = strstr(st, "SigBlk:")) && strchr(blk, '\n')) break;
+				blk = NULL;
+				char *nl = strrchr(st, '\n'); /* keep only the last, unfinished line */
+				int keep = nl ? st + have - (nl + 1) : (have < (int) sizeof st - 1 ? have : 0);
+				memmove(st, st + have - keep, keep); have = keep;
+			}
 			raw_close(fd);
-			st[len > 0 ? len : 0] = '\0';
-			char *blk = strstr(st, "SigBlk:");
 			if (!blk) continue;
 			unsigned long long mask = 0;
 			for (blk += 7; *blk == '\t' || *blk == ' '; ++blk);
@@ -103,7 +111,10 @@ void __systrap_add_unblockable(unsigned long long bits)
 		struct kernel_sigaction act = { 0 };
 		if (sig == SIGKILL || sig == SIGSTOP) continue;
 		struct generic_syscall gs = MKGS4(SYS_rt_sigaction, sig, NULL, &act, sizeof act.mask);
-		if (do_syscall_noinline(&gs) != 0 || !(act.mask & bits)) continue;
+		/* SIG_DFL and SIG_IGN run no handler, and re-installing them can discard
+		 * pending signals. FIXME: a sigaction racing from another thread is lost. */
+		if (do_syscall_noinline(&gs) != 0 || !(act.mask & bits)
+				|| act.handler == (void *) 0 || act.handler == (void *) 1) continue;
 		act.mask &= ~bits;
 		gs = (struct generic_syscall) MKGS4(SYS_rt_sigaction, sig, &act, NULL, sizeof act.mask);
 		do_syscall_noinline(&gs);
