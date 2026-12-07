@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <errno.h>
 #include "systrap_private.h"
 #include "do-syscall.h"
 
@@ -77,6 +78,36 @@ static void clear_unblockable(struct generic_syscall *gsp, struct unblockable_co
 	c->mask = *(const unsigned long long *) *p_mask & ~__systrap_unblockable_signals;
 	*p_mask = (long int) &c->mask;
 }
+
+#ifdef __x86_64__
+/* A trapped rt_sigprocmask runs inside our handler, whose sigreturn would put
+ * back the mask saved in the sigframe; so change that saved mask instead. */
+static void emulate_rt_sigprocmask(struct generic_syscall *gsp)
+{
+	unsigned long long *p_mask = (unsigned long long *) &gsp->saved_context->uc.uc_sigmask;
+	unsigned long long old = *p_mask, new = old;
+	const unsigned long long *set = (const unsigned long long *) gsp->args[1];
+	unsigned long long *oldset = (unsigned long long *) gsp->args[2];
+	long int ret = 0;
+	if (gsp->args[3] != sizeof old) ret = -EINVAL;
+	else if (set) switch (gsp->args[0])
+	{
+		case SIG_BLOCK: new |= *set; break;
+		case SIG_UNBLOCK: new &= ~*set; break;
+		case SIG_SETMASK: new = *set; break;
+		default: ret = -EINVAL; break;
+	}
+	if (ret == 0)
+	{
+		*p_mask = new & ~(__systrap_unblockable_signals
+				| (1ull << (SIGKILL - 1)) | (1ull << (SIGSTOP - 1)));
+		if (oldset) *oldset = old;
+	}
+	fixup_sigframe_for_return(gsp->saved_context, ret,
+		trap_len(&gsp->saved_context->uc.uc_mcontext), NULL);
+	__systrap_post_handling(gsp, ret, /* do_caller_fixup */ 0);
+}
+#endif
 
 /* We may or may not have syscall names linked in.
  * This is just to avoid a dependency on our syscall interface spec.  */
@@ -310,6 +341,17 @@ void handle_sigill(int n)
 		 * WHAT does that mean? Why should the replacement syscall not just
 		 * link to __systrap_post_handling directly?  */
 		replaced_syscalls[gsp.syscall_number](&gsp, &__systrap_post_handling);
+	}
+	else if (gsp.syscall_number == __NR_rt_sigprocmask)
+	{
+#ifdef __x86_64__
+		emulate_rt_sigprocmask(&gsp);
+#else
+		static _Bool warned;
+		if (!warned) { warned = 1; debug_printf(0, "libsystrap: rt_sigprocmask is not emulated on this "
+			"architecture, so the program's mask changes are lost; use an x86-64 build\n"); }
+		do_generic_syscall_and_fixup(&gsp);
+#endif
 	}
 	else
 	{
