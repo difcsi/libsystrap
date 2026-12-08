@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# a newer push to the same branch supersedes a build still running
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# On the self-hosted runner on er-colo-inf01, in its liballocs-ci image (Ubuntu 24.04 with the build
+# and test dependencies, and a musl mirror since git.musl-libc.org is unreachable from there), which is
+# defined and built on that machine. The runner only takes jobs from difcsi or stephenrkell.
+jobs:
+  build-and-test:
+    runs-on: [self-hosted, libsystrap]
+    container: localhost:5000/liballocs-ci:1
+    steps:
+      - name: Checkout code with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # the runner keeps its checkout between runs, so start from clean submodules too
+      - name: Clean submodules
+        run: git submodule foreach --recursive -q 'git clean -ffdxq && git reset -q --hard'
+
+      - name: Build submodules
+        run: make -C contrib -j $(nproc)
+
+      - name: Build project
+        id: build
+        run: |
+          . contrib/env.sh
+          make -j $(nproc)
+
+      # one step per test directory, so a failure or a hang in one doesn't hide the others
+      - name: Run generic tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: make -k -C test ARCH=x86_64 generic-recursive
+
+      - name: Run x86_64 tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: make -k -C test/x86_64
+
+      - name: Run client tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: make -k -C test/client
+
+      - name: Run support tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: make -k -C test/support
