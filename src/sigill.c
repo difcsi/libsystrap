@@ -57,24 +57,44 @@ void handle_sigill(int n)
 	/* If we haven't set real_sysinfo by now, assume we didn't create a fake one.
 	 * We snarf the real one, as it will be unconditionally restored on return. */
 	if (!real_sysinfo) real_sysinfo = *(void**)(tls+16);
+	/* Save the possibly-fake sysinfo that was active in the user code,
+	 * and switch to the real one, for our use.
+	 *
+	 * FIXME: if a nested signal handler runs here, we will expose the
+	 * real sysinfo. We could do various things about this, e.g. refrain
+	 * from using vdso calls ourselves (cf. now we let musl decide for us...). */
 	void *saved_sysinfo = *(void**)(tls+16);
 	*(void**)(tls+16) = real_sysinfo;
+#endif
+	/* NEW: let's exit the sighandler as quickly as possible and instead
+	 * handle everything from an asm path in non-signal context. */
+#if 0 && defined(__x86_64__)  /* <-- remove when ready */
+	__asm__ volatile ("mov %1, %0" : "=m"(p_frame->uc.uc_mcontext.MC_REG(rcx, RCX)) : "r"(p_frame->uc.uc_mcontext.MC_REG_IP));
+	__asm__ volatile ("mov %1, %0" : "=m"(p_frame->uc.uc_mcontext.MC_REG_IP) : "r"(&__systrap_call_handler));
+#if 0
+	p_frame->uc.uc_mcontext.MC_REG(rcx, RCX) = p_frame->uc.uc_mcontext.MC_REG_IP;
+	p_frame->uc.uc_mcontext.MC_REG_IP = &__systrap_call_handler;
+#endif
+	return;
+#elif defined(__i386__)
+	/* Are we free to clobber %ecx in 32-bit mode? No, I don't think so.
+	 * Maybe we could push something? This means we can't ensure that
+	 * the handler will get the same register file that was current at
+	 * the system call site. The other option is to use a thread-local,
+	 * which is playing with fire... do we have working TLS in this
+	 * context, even? Let's just not support call-frame hnadling on
+	 * i386 for now. We could do something like (1) on the initial thread,
+	 * save space high up the stack, while (2) on an non-initial thread,
+	 * ensure we have working TLS by then. */
+#elif defined(__x86_64__)
+	/* continue with the fallback path below */
+#else
+#error "Unrecognised architecture"
 #endif
 
 	/* Decode the syscall using sigcontext. */
 	_handle_sigill_debug_printf(1, "Took a trap from instruction at %p",
 			(void*) p_frame->uc.uc_mcontext.MC_REG_IP);
-#ifdef EXECUTABLE
-	if (p_frame->uc.uc_mcontext.MC_REG_IP == (uintptr_t) ignore_ud2_addr)
-	{
-		_handle_sigill_debug_printf(1, " which is our test trap address; continuing.\n");
-		resume_from_sigframe(0, p_frame, 2);
-#if defined(__i386__)
-		*(void**)(tls+16) = saved_sysinfo;
-#endif
-		return;
-	}
-#endif
 
 #if defined(__x86_64__)
 	unsigned long syscall_num = (unsigned long) p_frame->uc.uc_mcontext.MC_REG(rax, RAX);
@@ -87,59 +107,6 @@ void handle_sigill(int n)
 	assert(syscall_num < SYSCALL_MAX);
 	_handle_sigill_debug_printf(1, " which we think is syscall %s/%ld\n",
 		&syscall_names[0] ? syscall_names[syscall_num] : "(names not linked in)", syscall_num);
-
-#if 0
-	if (syscall_num == __NR_rt_sigreturn
-#ifdef __i386__
-	    || syscall_num == __NR_sigreturn
-#endif
-	) {
-		/* We can't trap sigreturn. But also, we can't easily know at load time
-		 * which syscall sites are going to do sigreturn. (Some static analysis
-		 * could figure that out, but we're not clever enough yet.)
-		 *
-		 * So the approach for now is: untrap the site, then immediately resume
-		 * without advancing the program context. It will proceed with the
-		 * sigreturn as if we never trapped it.
-		 *
-		 * This is potentially unsound, e.g. if it does sigreturn via syscall()
-		 * (which would be whacked, but anyway) as it would untrap a generic
-		 * syscall site, missing future syscalls. So we still need that clever
-		 * static analysis, or a sigreturn-from-userspace, or a sandboxed
-		 * "process supervisor" that can somehow do the sigreturn, or... some
-		 * better solution.
-		 */
-		void *addr = (void*) p_frame->uc.uc_mcontext.MC_REG_IP;
-		_handle_sigill_debug_printf(1, "Untrapping sigreturn site %p\n", addr);
-		unsigned page_size = MIN_PAGE_SIZE; // FIXME: use actual page size from auxv
-		int ret = raw_mprotect((void*)RELF_ROUND_DOWN_(addr, page_size), page_size, PROT_WRITE);
-		assert(ret == 0);
-		assert(is_ud2(addr));
-		// HACK: this assumes we know exactly which instruction we clobbered
-		static const unsigned char syscall_insn[] = {
-#if defined(__x86_64__)
-		0x0f, 0x05 /* syscall */
-#elif defined(__i386__)
-		0xcd, 0x80 /* int 0x80 */
-#else
-#error "Unsupported architecture"
-#endif
-		};
-		replace_instruction_with(addr, sizeof syscall_insn, syscall_insn, sizeof syscall_insn);
-		ret = raw_mprotect((void*)RELF_ROUND_DOWN_(addr, page_size), page_size, PROT_READ|PROT_EXEC);
-		assert(ret == 0);
-		/* Hmm. Do we need to set a successful return value? No because sigreturn
-		 * doesn't return a value, it just resumes a context (which is oblivious). */
-#if 0
-#if defined(__x86_64__)
-		p_frame->uc.uc_mcontext.MC_REG(rax, RAX) = 0;
-#elif defined(__i386__)
-		p_frame->uc.uc_mcontext.MC_REG(eax, EAX) = 0;
-#endif
-#endif
-		goto out;
-	}
-#endif
 
 	/* FIXME: check whether this syscall creates executable mappings; if so,
 	 * we make them nx, do the rewrite, then make them x. */
@@ -209,8 +176,8 @@ void handle_sigill(int n)
             // Do the call we actually want to do
             void *ret = raw_frob(old_addr ^ 0x42);
             // Do the post-handling
-            post(s, (long) ret, 1); //<------- "1" means YES PLEASE FIXUP THE SIGFRAME
-                                    // i.e. "we did not fix it up ourselves, lazy lazy"
+            post(s, (long) ret);
+            fixup_sigframe_for_return(s->saved_context, (long) ret, 2);
         // NOW return to the caller so it can do the resume for us
     }
 
@@ -221,27 +188,13 @@ void handle_sigill(int n)
 	 * "replace". And the replacement has the option of calling the post-handling.
 	 * (The pre-handling is always called, before the replacement.)
 	 *
-	 * We tell the post-handler whether it's necessary to do the sigframe
-	 * fixup. This lets the fixup appear only in the post-handler in the common case,
-	 * but some replacement syscalls may do their own fixup and tell the handler
-	 * they don't need the usual fixup.
-	 *
-	 * XXX: is this flexibility really needed? Are there any applications which
-	 * want to replace a syscall while doing their own fixup, so would pass 0 not
-	 * 1 above? Possibly yes, e.g. doing funky things with clone(). Our generic
-	 * emulation of clone() does its own sigframe fixup.
-	 *
-	 * Conversely, are there any emulation paths where we *do* want the
-	 * post-handler to do the fixup, i.e. we would pass 1 here? Yes, it keeps the
-	 * frob_replacement code simpler if we don't have to do the fixup explicitly (save "1").
-	 *
-	 * Why not have replacement syscalls, e.g. have post_handler be noreturn?
-	 * Now it is not noreturn; it fixes up the sigframe but then returns here,
-	 * and it is our return path that does the sigreturn. That at least saves us
-	 * from emulating the return-to-__restore_rt path, i.e. the exit path from
-	 * this function.
+	 * We took away the option for some replacement syscalls to do their own
+	 * fixup and tell the handler they don't need the usual fixup... will see
+	 * if this bites. Support for a replacement clone() seems to be the issue...
+	 * more below.
 	 */
-	__systrap_pre_handling(&gsp);
+	if (__systrap_pre_handling) __systrap_pre_handling(&gsp);
+	long ret;
 	if (replaced_syscalls[gsp.syscall_number])
 	{
 		/* Since replaced_syscalls holds function pointers, these calls will 
@@ -259,18 +212,21 @@ void handle_sigill(int n)
 		 * ask it to fix up the sigframe.
 		 *
 		 * Replacement syscalls should have the *option* of doing their own sigframe fixup,
-		 * just like we have for our own clone handler. That's why it makes sense to
-		 * pass the post-handler an argument for whether to fix up or not.
+		 * just like we have for our own clone handler. That's why we don't just do the
+		 * fixup below, along the exit path; the replacement has to do it, as shown in
+		 * frob_replacement() above.
 		 *
-		 * "We therefore pass the post-handling as a function."
-		 * WHAT does that mean? Why should the replacement syscall not just
-		 * link to __systrap_post_handling directly?  */
-		replaced_syscalls[gsp.syscall_number](&gsp, &__systrap_post_handling);
+		 * Does clone() prevent control from returning here? Actually no... our
+		 * clone() handling is painstakingly crafted to return through here
+		 * and hit the usual sigreturn path, even in the child thread.
+		 */
+		ret = replaced_syscalls[gsp.syscall_number](&gsp);  /* XXX: this skips the post-syscall handling! FIXME! */
 	}
 	else
 	{
-		do_generic_syscall_and_fixup(&gsp);
+		ret = do_generic_syscall_and_fixup(&gsp); /* this does the post-syscall handling */
 	}
+	if (__systrap_post_handling) __systrap_post_handling(&gsp, ret);
 out:
 	_handle_sigill_debug_printf(1, "Resuming from instruction at %p\n", p_frame->uc.uc_mcontext.MC_REG_IP);
 #if defined(__i386__)
