@@ -35,6 +35,10 @@ void (*__systrap_get_sigill_handler(void))(int, void *, void *);
 void __libsystrap_force_init(void) __attribute__((visibility("hidden")));
 
 struct ibcs_sigframe; /* opaque */
+/* While this thread is emulating a trapped syscall, the program's
+ * stack and instruction pointers at the syscall; else null. */
+void *__systrap_saved_sp_internal(void);
+void *__systrap_saved_ip_internal(void);
 
 /* If we give the application a fake vDSO / sysinfo,
  * we have to save/restore the original. */
