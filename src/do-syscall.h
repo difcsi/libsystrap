@@ -376,16 +376,7 @@ do_generic_syscall_and_fixup(struct generic_syscall *gsp)
 					 + (uintptr_t)(((struct clone_args *) gsp->args[0])->stack_size)
 				): NULL);
 #ifdef __x86_64__
-			if (ret == 0 && __systrap_clone_child_direct_sigreturn)
-			{
-				/* The clone_args may be on the parent's stack, which it is already
-				 * reusing, so the sp just computed from it is not reliable. Resume on
-				 * our own (new) stack instead, 16-byte aligned. */
-				uintptr_t sp;
-				__asm__ volatile ("mov %%rsp, %0" : "=r"(sp));
-				gsp->saved_context->uc.uc_mcontext.MC_REG_SP = sp & ~(uintptr_t) 0xf;
-				clone_child_sigreturn(gsp);
-			}
+			if (ret == 0 && __systrap_clone_child_direct_sigreturn) clone_child_sigreturn(gsp);
 #endif
 			break;
 #endif
