@@ -1,6 +1,7 @@
 [submodule "contrib/librunt"]
 	path = contrib/librunt
 	url = https://github.com/stephenrkell/librunt.git
+	branch = upstream-fixes
 [submodule "contrib/xed"]
 	path = contrib/xed
 	url = https://github.com/intelxed/xed.git
