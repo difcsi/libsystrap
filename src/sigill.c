@@ -348,6 +348,18 @@ void handle_sigill(int n)
 	struct unblockable_copies copies;
 	clear_unblockable(&gsp, &copies);
 	if (__systrap_pre_handling) __systrap_pre_handling(&gsp);
+#ifdef __linux__
+	/* A clone3 child reads its clone_args after the clone, but the parent may
+	 * already be reusing them (often they are in its frame). Clone from a copy
+	 * in our frame instead: the child's stack copy takes it along. */
+	unsigned long long clone_args_copy[32];
+	if (gsp.syscall_number == __NR_clone3 && gsp.args[0]
+			&& (unsigned long) gsp.args[1] <= sizeof clone_args_copy)
+	{
+		memcpy(clone_args_copy, (void*) gsp.args[0], gsp.args[1]);
+		gsp.args[0] = (long int) clone_args_copy;
+	}
+#endif
 	long ret;
 	if (unlikely(replaced_syscalls[gsp.syscall_number] != NULL))
 	{
