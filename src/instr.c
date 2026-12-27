@@ -108,6 +108,16 @@ static int instr_len_xed(unsigned char *ins, unsigned char *end)
 	if (decoded) return xed_decoded_inst_get_length(decoded);
     return -1;
 }
+static _Bool is_pc_relative(const xed_decoded_inst_t *decoded)
+{
+	if (xed_decoded_inst_get_branch_displacement_width(decoded) > 0) return 1;
+	for (unsigned i = 0; i < xed_decoded_inst_number_of_memory_operands(decoded); ++i)
+	{
+		xed_reg_enum_t base = xed_decoded_inst_get_base_reg(decoded, i);
+		if (base == XED_REG_RIP || base == XED_REG_EIP) return 1;
+	}
+	return 0;
+}
 #endif
 #ifdef USE_X86_DECODE
 static THREAD unsigned const char *limit;
@@ -490,7 +500,7 @@ instr_len_extended(unsigned const char *ins, unsigned const char *end)
 	/* HACK: manual zeroing. See comment elsewhere for the other similar 'xedd'. */
 	xed_decoded_inst_t xedd = (struct xed_decoded_inst_s) { ._decoded_length = 0 };
 	xed_decoded_inst_t *decoded = do_xed_decode(ins, end, &xedd);
-	if (!decoded) return ret; // length==-1 signals error
+	if (!decoded) { ret.len = 0; return ret; }
 	unsigned nfields_used = 0;
 #if 0 /* We need to test this */
 	if (decoded->_operands.disp_width > 0)
@@ -509,7 +519,7 @@ instr_len_extended(unsigned const char *ins, unsigned const char *end)
 
 #endif /* new xed-based operand code */
 #endif /* USE_XED */
-	if (ret.len == 7 && ins[0] == 0x48 && ins[1] == 0x8b)
+	if (ret.len == 7 && ins[0] == 0x48 && ins[1] == 0x8b && (ins[2] & 0xc7) == 0x05 /* RIP-relative */)
 	{
 		//  48 8b 0d 09 8b 02 00    mov    0x28b09(%rip),%rcx
 		ret.relocatable_fields[0] = (struct relocatable_field_info) {
@@ -517,12 +527,10 @@ instr_len_extended(unsigned const char *ins, unsigned const char *end)
 			.fieldoff_nbits = 24,
 			.fieldlen_nbits = 32
 		};
-#ifdef USE_XED
-        write_string("Saw 48 8b instruction with disp_width ");
-        write_ulong((unsigned long) decoded->_operands.disp_width);
-        write_string("\n");
-#endif
 	}
+#ifdef USE_XED
+	else if (is_pc_relative(decoded)) ret.len = 0; // we can't describe how to move it
+#endif
 	return ret;
 }
 
