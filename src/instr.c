@@ -75,13 +75,18 @@ static int instr_len_udis86(unsigned char *ins, unsigned char *end)
 #endif
 #ifdef USE_XED
 _Bool xed_done_init __attribute__((visibility("hidden"))) = 0;
+static void init_xed(void) __attribute__((constructor));
+static void init_xed(void)
+{
+	if (!xed_done_init)
+	{
+		xed_tables_init();
+		xed_done_init = 1;
+	}
+}
 xed_decoded_inst_t *do_xed_decode(unsigned char *ins, unsigned char *end, xed_decoded_inst_t *p_xedd)
 {
-    if (!xed_done_init)
-    {
-        xed_tables_init();
-        xed_done_init = 1;
-    }
+    init_xed();
     xed_decoded_inst_set_mode(p_xedd,
 #if defined(__x86_64__)
 			XED_MACHINE_MODE_LONG_64,
@@ -340,6 +345,133 @@ int enumerate_operands(unsigned const char *ins, unsigned const char *end,
 	return 0;
 }
 
+#endif
+#if defined(USE_XED) && !defined(USE_X86_DECODE)
+#include <ucontext.h>
+/* These have the values that x86_emulate.h gives them. */
+enum { OP_REG, OP_MEM, OP_IMM };
+enum { SEG_CS, SEG_SS, SEG_DS, SEG_ES, SEG_FS, SEG_GS };
+
+static int dwarf_reg(xed_reg_enum_t reg, int *out_gregs_idx)
+{
+#define CASE(FRAG, num) case XED_REG_ ## FRAG: *out_gregs_idx = REG_ ## FRAG; return num;
+#if defined(__x86_64__)
+	switch (xed_get_largest_enclosing_register(reg))
+	{
+		CASE(RAX, DWARF_X86_64_RAX)
+		CASE(RDX, DWARF_X86_64_RDX)
+		CASE(RCX, DWARF_X86_64_RCX)
+		CASE(RBX, DWARF_X86_64_RBX)
+		CASE(RSI, DWARF_X86_64_RSI)
+		CASE(RDI, DWARF_X86_64_RDI)
+		CASE(RBP, DWARF_X86_64_RBP)
+		CASE(RSP, DWARF_X86_64_RSP)
+		CASE(R8,  DWARF_X86_64_R8)
+		CASE(R9,  DWARF_X86_64_R9)
+		CASE(R10, DWARF_X86_64_R10)
+		CASE(R11, DWARF_X86_64_R11)
+		CASE(R12, DWARF_X86_64_R12)
+		CASE(R13, DWARF_X86_64_R13)
+		CASE(R14, DWARF_X86_64_R14)
+		CASE(R15, DWARF_X86_64_R15)
+		CASE(RIP, DWARF_X86_64_RIP)
+#elif defined(__i386__)
+	switch (xed_get_largest_enclosing_register32(reg))
+	{
+		CASE(EAX, 0)
+		CASE(ECX, 1)
+		CASE(EDX, 2)
+		CASE(EBX, 3)
+		CASE(ESP, 4)
+		CASE(EBP, 5)
+		CASE(ESI, 6)
+		CASE(EDI, 7)
+		CASE(EIP, 8)
+#else
+#error "Unrecognised x86 architecture."
+#endif
+		default: return -1;
+	}
+#undef CASE
+}
+
+int enumerate_operands(unsigned const char *ins, unsigned const char *end,
+	void *mcontext_as_void,
+	void (*saw_operand)(int /*type*/, unsigned int /*bytes*/, uint32_t */*val*/,
+		unsigned long */*p_reg*/, int */*p_mem_seg*/, unsigned long */*p_mem_off*/,
+		int *p_fromreg1, int *p_fromreg2,
+		void */*arg*/),
+	void *arg
+	)
+{
+	mcontext_t *mcontext = (mcontext_t *) mcontext_as_void;
+	xed_decoded_inst_t xedd = (struct xed_decoded_inst_s) { ._decoded_length = 0 };
+	xed_decoded_inst_t *decoded = do_xed_decode((unsigned char *) ins, (unsigned char *) end, &xedd);
+	if (!decoded) return -1;
+	const xed_inst_t *inst = xed_decoded_inst_inst(decoded);
+	for (unsigned i = 0; i < xed_inst_noperands(inst); ++i)
+	{
+		const xed_operand_t *op = xed_inst_operand(inst, i);
+		xed_operand_enum_t name = xed_operand_name(op);
+		int idx;
+		if (name == XED_OPERAND_MEM0 || name == XED_OPERAND_MEM1)
+		{
+			unsigned m = (name == XED_OPERAND_MEM1);
+			xed_reg_enum_t regs[] = {
+				xed_decoded_inst_get_base_reg(decoded, m),
+				xed_decoded_inst_get_index_reg(decoded, m)
+			};
+			unsigned long off = xed_decoded_inst_get_memory_displacement(decoded, m);
+			int fromregs[2];
+			for (unsigned j = 0; j < 2; ++j)
+			{
+				fromregs[j] = dwarf_reg(regs[j], &idx);
+				if (fromregs[j] == -1) continue;
+				unsigned long val = (regs[j] == XED_REG_RIP || regs[j] == XED_REG_EIP) ?
+					(unsigned long) ins + xed_decoded_inst_get_length(decoded)
+					: mcontext->gregs[idx];
+				unsigned nbits = xed_get_register_width_bits64(regs[j]);
+				if (nbits < 8 * sizeof val) val &= (1ul << nbits) - 1;
+				off += val * (j == 1 ? xed_decoded_inst_get_scale(decoded, m) : 1);
+			}
+			unsigned addr_nbits = xed_decoded_inst_get_memop_address_width(decoded, m);
+			if (addr_nbits < 8 * sizeof off) off &= (1ul << addr_nbits) - 1;
+			int seg;
+			switch (xed_decoded_inst_get_seg_reg(decoded, m))
+			{
+				case XED_REG_CS: seg = SEG_CS; break;
+				case XED_REG_SS: seg = SEG_SS; break;
+				case XED_REG_ES: seg = SEG_ES; break;
+				case XED_REG_FS: seg = SEG_FS; break;
+				case XED_REG_GS: seg = SEG_GS; break;
+				default:         seg = SEG_DS; break;
+			}
+			saw_operand(OP_MEM, xed_decoded_inst_get_memory_operand_length(decoded, m),
+				NULL, NULL, &seg, &off, &fromregs[0], &fromregs[1], arg);
+		}
+		else if (xed_operand_is_register(name)
+			&& xed_operand_operand_visibility(op) != XED_OPVIS_SUPPRESSED)
+		{
+			xed_reg_enum_t reg = xed_decoded_inst_get_reg(decoded, name);
+			unsigned long *p_reg = (dwarf_reg(reg, &idx) == -1) ? NULL
+				: (unsigned long *) &mcontext->gregs[idx];
+			_Bool is_high_byte = reg >= XED_REG_GPR8h_FIRST && reg <= XED_REG_GPR8h_LAST;
+			saw_operand(OP_REG, xed_decoded_inst_operand_length_bits(decoded, i) / 8,
+				p_reg ? (uint32_t *) ((char *) p_reg + is_high_byte) : NULL,
+				p_reg, NULL, NULL, NULL, NULL, arg);
+		}
+		else if (name == XED_OPERAND_IMM0 || name == XED_OPERAND_IMM1)
+		{
+			uint64_t val = (name == XED_OPERAND_IMM1) ? xed_decoded_inst_get_second_immediate(decoded)
+				: xed_decoded_inst_get_immediate_is_signed(decoded) ?
+					(uint64_t) (int64_t) xed_decoded_inst_get_signed_immediate(decoded)
+				: xed_decoded_inst_get_unsigned_immediate(decoded);
+			saw_operand(OP_IMM, (name == XED_OPERAND_IMM1) ? 1 : xed_decoded_inst_get_immediate_width(decoded),
+				(uint32_t *) &val, NULL, NULL, NULL, NULL, NULL, arg);
+		}
+	}
+	return 0;
+}
 #endif
 #ifdef USE_OPDIS
 #define MAX_INSN_LENGTH 16
